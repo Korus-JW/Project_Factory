@@ -12,6 +12,19 @@ class UFactoryInventoryComponent;
 class UFactoryProductionComponent;
 class UFactoryLogComponent;
 
+/** 회전 전 점유 영역의 한 셀에 요구하는 지형이다. */
+USTRUCT(BlueprintType)
+struct PROJECT_FACTORY_API FFootprintTerrainRule
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terrain")
+	FIntPoint LocalCell = FIntPoint::ZeroValue;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terrain")
+	ETerrainType RequiredTerrain = ETerrainType::Land;
+};
+
 UENUM(BlueprintType)
 enum class EBuildingPortDirection : uint8
 {
@@ -57,10 +70,22 @@ public:
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Factory|Building|Road")
 	FBuildingRoadPort ExitPort;
 
+	/** 배열이 비어 있으면 기존 EntrancePort를 사용한다. 원소별로 활성화 여부를 설정한다. */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Factory|Building|Road")
+	TArray<FBuildingRoadPort> EntrancePorts;
+	/** 배열이 비어 있으면 기존 ExitPort를 사용한다. */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Factory|Building|Road")
+	TArray<FBuildingRoadPort> ExitPorts;
+
 	/** 입구 또는 출구 앞 도로 셀과 도로에서 건물을 향하는 비트를 계산한다. 잘못된 경계 설정은 실패한다. */
 	UFUNCTION(BlueprintPure, Category = "Factory|Building|Road")
 	bool GetRoadPort(bool bEntrance, FIntPoint AnchorGridCoordinate, int32 QuarterTurns,
-		FIntPoint& OutRoadCell, int32& OutConnectionMask) const;
+		FIntPoint& OutRoadCell, int32& OutConnectionMask, int32 PortIndex = 0) const;
+
+	/** 활성 연결점을 모두 반환한다. 잘못된 설정이 있으면 빈 배열과 false를 반환한다. */
+	UFUNCTION(BlueprintPure, Category = "Factory|Building|Road")
+	bool GetRoadPorts(bool bEntrance, FIntPoint AnchorGridCoordinate, int32 QuarterTurns,
+		TArray<FIntPoint>& OutRoadCells, TArray<int32>& OutConnectionMasks) const;
 
 	/** 각 축을 1~1024로 보정한 기본 점유 크기다. 한 셀은 500cm다. */
 	UFUNCTION(BlueprintPure, Category = "Factory|Building")
@@ -113,8 +138,12 @@ public:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Factory|Building|Components")
 	TObjectPtr<USceneComponent> RotationRoot;
 
-	/** 자동 중심 정렬 후 추가할 수평 보정값이다. 메시 높이는 기존 상대 Z를 유지한다. */
+	/** 기존 건물의 중심 정렬을 유지한다. 비활성화한 건물만 BP의 상대 위치를 그대로 사용한다. */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Factory|Building")
+	bool bAutoCenterBuildingMesh = true;
+
+	/** 자동 중심 정렬 후 추가할 수평 보정값이다. 메시 높이는 기존 상대 Z를 유지한다. */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Factory|Building", meta = (EditCondition = "bAutoCenterBuildingMesh"))
 	FVector2D MeshCenterOffset = FVector2D::ZeroVector;
 
 	/** 자식 블루프린트에서 메시와 상대 위치를 설정한다. 루트는 격자 기준점으로 유지한다. */
@@ -133,6 +162,11 @@ public:
 	/** 일반 건물은 땅만 허용한다. 항구 등은 자식 클래스에서 조건을 확장할 수 있다. */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Factory|Building")
 	TArray<ETerrainType> AllowedTerrainTypes;
+
+	/** 전체 허용 지형에 추가할 셀별 조건이다. 빈 배열이면 기존 검사만 적용한다.
+	 * LocalCell은 회전 전 최소 X/Y 기준이며 회전 시 입구·출구와 같은 방식으로 이동한다. */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Factory|Building|Placement")
+	TArray<FFootprintTerrainRule> FootprintTerrainRules;
 
 	/** 일반 건물은 None, 벌목장은 Wood, 채석장은 Stone으로 설정한다.
 	 * 자원 건물은 일치하는 자원이 최소 한 칸 필요하며 빈 땅은 함께 점유할 수 있다. */

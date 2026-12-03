@@ -180,10 +180,9 @@ bool UTerrainWorldSubsystem::CanPlaceBuilding(AFactoryBuildingBase* Building,
 	if (!IsValid(Building)) return OperationLog.Fail(this, TEXT("BuildingValidation"), TEXT("Building is null or invalid."));
 	for (bool bEntrance : {true, false})
 	{
-		const auto& Port = bEntrance ? Building->EntrancePort : Building->ExitPort;
-		FIntPoint RoadCell;
-		int32 Mask;
-		if (Port.bEnabled && !Building->GetRoadPort(bEntrance, AnchorGridCoordinate, QuarterTurns, RoadCell, Mask)) return false;
+		TArray<FIntPoint> RoadCells;
+		TArray<int32> Masks;
+		if (!Building->GetRoadPorts(bEntrance, AnchorGridCoordinate, QuarterTurns, RoadCells, Masks)) return false;
 	}
 	if (Building->GetWorld() != GetWorld())
 	{
@@ -211,17 +210,18 @@ bool UTerrainWorldSubsystem::TryRegisterBuilding(AFactoryBuildingBase* Building,
 	TArray<FRegisteredRoadPort> Ports;
 	for (bool bEntrance : {true, false})
 	{
-		const FBuildingRoadPort& Config = bEntrance ? Building->EntrancePort : Building->ExitPort;
-		if (!Config.bEnabled) continue;
-		FIntPoint RoadCell;
-		int32 Mask;
-		if (!Building->GetRoadPort(bEntrance, AnchorGridCoordinate, QuarterTurns, RoadCell, Mask)) return false;
-		PortCells.Add(RoadCell);
-		FRegisteredRoadPort Port;
-		Port.Building = Building;
-		Port.bEntrance = bEntrance;
-		Port.Mask = Mask;
-		Ports.Add(Port);
+		TArray<FIntPoint> RoadCells;
+		TArray<int32> Masks;
+		if (!Building->GetRoadPorts(bEntrance, AnchorGridCoordinate, QuarterTurns, RoadCells, Masks)) return false;
+		for (int32 Index = 0; Index < RoadCells.Num(); ++Index)
+		{
+			PortCells.Add(RoadCells[Index]);
+			FRegisteredRoadPort Port;
+			Port.Building = Building;
+			Port.bEntrance = bEntrance;
+			Port.Mask = Masks[Index];
+			Ports.Add(Port);
+		}
 	}
 	// 검사가 끝난 뒤에만 모든 셀을 기록하므로 실패 시 부분 점유가 남지 않는다.
 	TArray<FIntPoint> Cells = Building->GetFootprintCells(AnchorGridCoordinate, QuarterTurns);
@@ -284,6 +284,27 @@ int32 UTerrainWorldSubsystem::GetBuildingRoadConnectionMask(FIntPoint RoadCell) 
 		for (const auto& Port : *Ports) if (Port.Building.IsValid()) Mask |= Port.Mask;
 	}
 	return Mask;
+}
+
+TArray<FIntPoint> UTerrainWorldSubsystem::GetRegisteredBuildingRoadPorts(AFactoryBuildingBase* Building, bool bEntrance) const
+{
+	TArray<FIntPoint> Result;
+	if (!IsValid(Building))
+	{
+		OperationLog.Fail(this, TEXT("GetRegisteredBuildingRoadPorts"), TEXT("Building is null or invalid."));
+		return Result;
+	}
+	if (const auto* Cells = RegisteredPortCells.Find(TWeakObjectPtr<AFactoryBuildingBase>(Building)))
+	{
+		for (const FIntPoint& Cell : *Cells)
+		{
+			if (const auto* Ports = BuildingRoadPorts.Find(Cell))
+				for (const auto& Port : *Ports)
+					if (Port.Building.Get() == Building && Port.bEntrance == bEntrance) Result.AddUnique(Cell);
+		}
+	}
+	OperationLog.Succeed(TEXT("GetRegisteredBuildingRoadPorts"));
+	return Result;
 }
 
 bool UTerrainWorldSubsystem::GetRegisteredBuildingRoadPort(AFactoryBuildingBase* Building,

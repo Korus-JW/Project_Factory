@@ -45,8 +45,8 @@ bool UTerrainDataLibrary::GenerateTestChunk(FIntPoint ChunkCoordinate, FTerrainC
 	{
 		LandIndices.Swap(I, Random.RandRange(0, I));
 	}
-	// 땅의 약 10%씩 나무와 돌로 지정한다. 땅이 두 칸 이상이면 각 자원을 최소 한 칸 보장한다.
-	const int32 CountPerResource = FMath::Min(LandIndices.Num() / 2, FMath::Max(1, LandIndices.Num() / 10));
+	// 땅의 약 3%씩 나무와 돌로 지정한다. 땅이 두 칸 이상이면 각 자원을 최소 한 칸 보장한다.
+	const int32 CountPerResource = FMath::Min(LandIndices.Num() / 2, FMath::Max(1, LandIndices.Num() * 3 / 100));
 	for (int32 I = 0; I < CountPerResource; ++I)
 	{
 		OutData.Cells[LandIndices[I]].ResourceType = ECellResourceType::Wood;

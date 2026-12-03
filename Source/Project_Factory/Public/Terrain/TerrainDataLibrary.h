@@ -14,7 +14,7 @@ public:
 	/** 언리얼 센티미터 단위의 격자 간격이다. */
 	static constexpr float CellSize = 500.0f;
 
-	/** Y < WaterRows인 행은 물이며 땅의 약 10%씩 나무와 돌을 배치한다.
+	/** Y < WaterRows인 행은 물이며 땅의 약 8%씩 나무와 돌을 배치한다.
 	 * 같은 입력은 같은 분포를 만든다. 크기는 1~1024이며 WaterRows는 범위 안으로 보정한다. */
 	UFUNCTION(BlueprintCallable, Category = "Factory|Terrain")
 	static bool GenerateTestChunk(FIntPoint ChunkCoordinate, FTerrainChunkData& OutData,

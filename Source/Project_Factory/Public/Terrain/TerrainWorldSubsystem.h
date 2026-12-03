@@ -32,6 +32,9 @@ public:
 	/** 등록 당시의 입구 또는 출구 앞 셀을 반환한다. 도로가 없어도 위치는 조회할 수 있다. */
 	UFUNCTION(BlueprintPure, Category = "Factory|Terrain|Road")
 	bool GetRegisteredBuildingRoadPort(AFactoryBuildingBase* Building, bool bEntrance, FIntPoint& OutRoadCell) const;
+	/** 등록된 입구 또는 출구의 도로 셀을 모두 반환한다. */
+	UFUNCTION(BlueprintPure, Category = "Factory|Terrain|Road")
+	TArray<FIntPoint> GetRegisteredBuildingRoadPorts(AFactoryBuildingBase* Building, bool bEntrance) const;
 	UFUNCTION(BlueprintPure, Category = "Factory|Terrain|Road")
 	ARoadNetworkActor* GetRoadNetworkAtCell(FIntPoint GridCoordinate) const;
 

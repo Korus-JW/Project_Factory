@@ -10,11 +10,17 @@
 #include "Engine/StaticMesh.h"
 
 bool AFactoryBuildingBase::GetRoadPort(bool bEntrance, FIntPoint AnchorGridCoordinate,
-	int32 QuarterTurns, FIntPoint& OutRoadCell, int32& OutConnectionMask) const
+	int32 QuarterTurns, FIntPoint& OutRoadCell, int32& OutConnectionMask, int32 PortIndex) const
 {
 	OutRoadCell = FIntPoint::ZeroValue;
 	OutConnectionMask = 0;
-	const FBuildingRoadPort& Port = bEntrance ? EntrancePort : ExitPort;
+	const TArray<FBuildingRoadPort>& Configs = bEntrance ? EntrancePorts : ExitPorts;
+	if (PortIndex < 0 || (Configs.IsEmpty() ? PortIndex != 0 : !Configs.IsValidIndex(PortIndex)))
+	{
+		return FactoryLog->ReportFailure(TEXT("GetRoadPort"), TEXT("Port index is out of range."),
+			FString::Printf(TEXT("Entrance=%d Index=%d"), bEntrance, PortIndex));
+	}
+	const FBuildingRoadPort& Port = Configs.IsEmpty() ? (bEntrance ? EntrancePort : ExitPort) : Configs[PortIndex];
 	FIntPoint Size = GetFootprintSize();
 	FIntPoint Cell = Port.LocalCell;
 	int32 Direction = static_cast<int32>(Port.OutwardDirection);
@@ -52,6 +58,33 @@ bool AFactoryBuildingBase::GetRoadPort(bool bEntrance, FIntPoint AnchorGridCoord
 	FactoryLog->ClearFailure(Operation);
 	OutRoadCell = FIntPoint(int32(X), int32(Y));
 	OutConnectionMask = 1 << ((Direction + 2) % 4);
+	return true;
+}
+
+bool AFactoryBuildingBase::GetRoadPorts(bool bEntrance, FIntPoint AnchorGridCoordinate, int32 QuarterTurns,
+	TArray<FIntPoint>& OutRoadCells, TArray<int32>& OutConnectionMasks) const
+{
+	OutRoadCells.Reset();
+	OutConnectionMasks.Reset();
+	const TArray<FBuildingRoadPort>& Configs = bEntrance ? EntrancePorts : ExitPorts;
+	const int32 Count = Configs.IsEmpty() ? 1 : Configs.Num();
+	for (int32 Index = 0; Index < Count; ++Index)
+	{
+		const FBuildingRoadPort& Config = Configs.IsEmpty() ? (bEntrance ? EntrancePort : ExitPort) : Configs[Index];
+		if (!Config.bEnabled) continue;
+		FIntPoint Cell;
+		int32 Mask;
+		if (!GetRoadPort(bEntrance, AnchorGridCoordinate, QuarterTurns, Cell, Mask, Index))
+		{
+			OutRoadCells.Reset();
+			OutConnectionMasks.Reset();
+			return false;
+		}
+		// 같은 연결점을 중복 설정한 경우 등록 전에 합친다.
+		const int32 Existing = OutRoadCells.IndexOfByKey(Cell);
+		if (Existing != INDEX_NONE) OutConnectionMasks[Existing] |= Mask;
+		else { OutRoadCells.Add(Cell); OutConnectionMasks.Add(Mask); }
+	}
 	return true;
 }
 
@@ -160,6 +193,32 @@ bool AFactoryBuildingBase::CanPlaceOnTerrain(FIntPoint AnchorGridCoordinate, int
 	{
 		return FactoryLog->ReportFailure(TEXT("CanPlaceOnTerrain"), TEXT("Required resource is missing from the footprint."), AnchorGridCoordinate.ToString(), FailureLevel);
 	}
+	// 전체 점유 영역 검사 이후이므로 기준 좌표와 회전된 로컬 좌표의 합은 int32 범위 안이다.
+	const FIntPoint BaseSize = GetFootprintSize();
+	const int32 Turns = (QuarterTurns % 4 + 4) % 4;
+	for (const FFootprintTerrainRule& Rule : FootprintTerrainRules)
+	{
+		FIntPoint LocalCell = Rule.LocalCell;
+		if (LocalCell.X < 0 || LocalCell.Y < 0 || LocalCell.X >= BaseSize.X || LocalCell.Y >= BaseSize.Y)
+		{
+			return FactoryLog->ReportFailure(TEXT("CanPlaceOnTerrain"), TEXT("Terrain rule cell is outside the unrotated footprint."),
+				FString::Printf(TEXT("LocalCell=%s Size=%s"), *LocalCell.ToString(), *BaseSize.ToString()), EFactoryLogLevel::Warning);
+		}
+		FIntPoint Size = BaseSize;
+		for (int32 I = 0; I < Turns; ++I)
+		{
+			LocalCell = FIntPoint(Size.Y - 1 - LocalCell.Y, LocalCell.X);
+			Size = FIntPoint(Size.Y, Size.X);
+		}
+		const FIntPoint Coordinate = AnchorGridCoordinate + LocalCell;
+		FGridCellData Cell;
+		if (!Terrain->GetCellAtGridCoordinate(Coordinate, Cell) || Cell.TerrainType != Rule.RequiredTerrain)
+		{
+			return FactoryLog->ReportFailure(TEXT("CanPlaceOnTerrain"), TEXT("Footprint terrain rule is not satisfied."),
+				FString::Printf(TEXT("LocalCell=%s GridCell=%s RequiredTerrain=%d QuarterTurns=%d"),
+					*Rule.LocalCell.ToString(), *Coordinate.ToString(), static_cast<int32>(Rule.RequiredTerrain), QuarterTurns), FailureLevel);
+		}
+	}
 	FactoryLog->ClearFailure(TEXT("CanPlaceOnTerrain"));
 	return true;
 }
@@ -227,15 +286,37 @@ void AFactoryBuildingBase::RefreshBuildingTransform()
 	{
 		BuildingMesh->AttachToComponent(RotationRoot, FAttachmentTransformRules::KeepRelativeTransform);
 	}
-	if (const UStaticMesh* Mesh = BuildingMesh->GetStaticMesh())
+	// 수동 배치에서는 BP에서 설정한 상대 위치를 생성 및 회전 시에도 그대로 유지한다.
+	if (!bAutoCenterBuildingMesh)
 	{
-		// 피벗 방향에 관계없이 메시 경계의 중심을 맞추며 원래 회전과 스케일은 보존한다.
-		const FVector Center = BuildingMesh->GetRelativeRotation().RotateVector(
-			Mesh->GetBoundingBox().GetCenter() * BuildingMesh->GetRelativeScale3D());
-		FVector Location = BuildingMesh->GetRelativeLocation();
-		Location.X = -Center.X + MeshCenterOffset.X;
-		Location.Y = -Center.Y + MeshCenterOffset.Y;
-		BuildingMesh->SetRelativeLocation(Location);
+		return;
+	}
+	// 비어 있는 BuildingMesh 아래에 조립한 건물도 전체 외형으로 중심을 계산한다.
+	// 월드 축 경계를 사용하면 회전에 따라 중심이 달라지므로 회전 루트의 로컬 공간에서 합친다.
+	TArray<USceneComponent*> VisualComponents;
+	BuildingMesh->GetChildrenComponents(true, VisualComponents);
+	VisualComponents.Add(BuildingMesh);
+	FBox VisualBounds(ForceInit);
+	const FMatrix WorldToVisual = RotationRoot->GetComponentTransform().ToInverseMatrixWithScale();
+	for (USceneComponent* Component : VisualComponents)
+	{
+		const UStaticMeshComponent* MeshComponent = Cast<UStaticMeshComponent>(Component);
+		if (MeshComponent && MeshComponent->GetStaticMesh())
+		{
+			const FMatrix MeshToVisual = MeshComponent->GetComponentTransform().ToMatrixWithScale() * WorldToVisual;
+			VisualBounds += MeshComponent->GetStaticMesh()->GetBoundingBox().TransformBy(MeshToVisual);
+		}
+	}
+	if (VisualBounds.IsValid)
+	{
+		const FVector Center = VisualBounds.GetCenter();
+		const FVector Delta(MeshCenterOffset.X - Center.X, MeshCenterOffset.Y - Center.Y, 0.0);
+		if (!Delta.IsNearlyZero())
+		{
+			// 부모만 이동해 자식 메시 간 배치와 각 메시의 높이·회전·크기를 보존한다.
+			BuildingMesh->SetRelativeLocation(BuildingMesh->GetRelativeLocation() + Delta);
+			UE_LOG(LogFactoryGame, Verbose, TEXT("Building visuals centered [Building=%s Delta=%s]"), *GetPathName(), *Delta.ToString());
+		}
 	}
 }
 
