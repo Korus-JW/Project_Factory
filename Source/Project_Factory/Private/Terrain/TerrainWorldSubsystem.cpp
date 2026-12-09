@@ -5,6 +5,73 @@
 #include "Engine/Engine.h"
 #include "Engine/World.h"
 #include "Buildings/FactoryBuildingBase.h"
+#include "Production/FactoryProductionComponent.h"
+
+TArray<AFactoryBuildingBase*> UTerrainWorldSubsystem::GetTransportDestinationCandidates(AFactoryBuildingBase* SourceBuilding, FName ItemId) const
+{
+	TArray<AFactoryBuildingBase*> Result;
+	if (!IsValid(SourceBuilding) || SourceBuilding->GetWorld() != GetWorld() || SourceBuilding->IsPlacementPreview()
+		|| !RegisteredBuildingCells.Contains(TWeakObjectPtr<AFactoryBuildingBase>(SourceBuilding)) || ItemId.IsNone())
+	{
+		OperationLog.Fail(this, TEXT("GetTransportDestinationCandidates"), TEXT("Source must be a registered non-preview building in this world and item ID must be non-empty."),
+			FString::Printf(TEXT("Source=%s Item=%s"), *GetPathNameSafe(SourceBuilding), *ItemId.ToString()));
+		return Result;
+	}
+	// 모든 출구에서 한 번만 탐색하여 연결된 도로 셀을 모은다.
+	TSet<FIntPoint> Visited;
+	TArray<FIntPoint> Queue;
+	for (const FIntPoint& Cell : GetRegisteredBuildingRoadPorts(SourceBuilding, false))
+	{
+		if (IsValid(GetRoadNetworkAtCell(Cell)) && !Visited.Contains(Cell))
+		{
+			Visited.Add(Cell);
+			Queue.Add(Cell);
+		}
+	}
+	const FIntPoint Steps[] = { FIntPoint(0, 1), FIntPoint(1, 0), FIntPoint(0, -1), FIntPoint(-1, 0) };
+	for (int32 Index = 0; Index < Queue.Num(); ++Index)
+	{
+		const FIntPoint Cell = Queue[Index];
+		const auto* Owner = GetRoadNetworkAtCell(Cell);
+		FRoadCellData Road;
+		if (!IsValid(Owner) || !Owner->GetRoad(Cell, Road)) continue;
+		for (int32 Direction = 0; Direction < 4; ++Direction)
+		{
+			if (!(Road.ConnectionMask & (1 << Direction))) continue;
+			const int64 X = int64(Cell.X) + Steps[Direction].X;
+			const int64 Y = int64(Cell.Y) + Steps[Direction].Y;
+			if (X < MIN_int32 || X > MAX_int32 || Y < MIN_int32 || Y > MAX_int32) continue;
+			const FIntPoint Next{ int32(X), int32(Y) };
+			if (Visited.Contains(Next)) continue;
+			const auto* NextOwner = GetRoadNetworkAtCell(Next);
+			FRoadCellData NextRoad;
+			if (!IsValid(NextOwner) || !NextOwner->GetRoad(Next, NextRoad)
+				|| !(NextRoad.ConnectionMask & (1 << ((Direction + 2) % 4)))) continue;
+			Visited.Add(Next);
+			Queue.Add(Next);
+		}
+	}
+	for (const auto& Pair : RegisteredBuildingCells)
+	{
+		auto* Candidate = Pair.Key.Get();
+		if (!IsValid(Candidate) || Candidate == SourceBuilding || Candidate->IsPlacementPreview()) continue;
+		const auto* Production = Candidate->FindComponentByClass<UFactoryProductionComponent>();
+		if (!Production || !Production->UsesInputItem(ItemId)) continue;
+		for (const auto& Entrance : GetRegisteredBuildingRoadPorts(Candidate, true))
+		{
+			if (Visited.Contains(Entrance))
+			{
+				Result.Add(Candidate);
+				break;
+			}
+		}
+	}
+	Result.Sort([](const AFactoryBuildingBase& A, const AFactoryBuildingBase& B) { return A.GetPathName() < B.GetPathName(); });
+	OperationLog.Succeed(TEXT("GetTransportDestinationCandidates"));
+	UE_LOG(LogFactoryGame, Log, TEXT("Transport destination candidates queried [Source=%s Item=%s Candidates=%d ReachableRoadCells=%d]"),
+		*SourceBuilding->GetPathName(), *ItemId.ToString(), Result.Num(), Visited.Num());
+	return Result;
+}
 
 namespace
 {

@@ -18,6 +18,11 @@ class PROJECT_FACTORY_API UTerrainWorldSubsystem : public UWorldSubsystem
 	GENERATED_BODY()
 
 public:
+	/** 출발 건물의 출구와 도로로 이어진 입구가 있고, 현재 제작법에서 품목을 소비하는 건물을 반환한다.
+	 * 저장 한도와 남은 공간은 검사하지 않는다. UI를 열거나 품목을 바꿀 때 호출한다. */
+	UFUNCTION(BlueprintCallable, Category = "Factory|Transport")
+	TArray<AFactoryBuildingBase*> GetTransportDestinationCandidates(AFactoryBuildingBase* SourceBuilding, FName ItemId) const;
+
 	/** 건물 등록·해제 성공 후 전체 격자 좌표를 전달한다. 이벤트 안에서 최신 점유를 조회할 수 있다. */
 	UPROPERTY(BlueprintAssignable, Category = "Factory|Terrain|Building")
 	FOnCellOccupancyChanged OnCellOccupancyChanged;

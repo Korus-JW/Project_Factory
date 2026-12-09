@@ -42,6 +42,18 @@ UFactoryProductionComponent::UFactoryProductionComponent()
 	PrimaryComponentTick.bCanEverTick = true;
 }
 
+bool UFactoryProductionComponent::UsesInputItem(FName ItemId) const
+{
+	if (ItemId.IsNone())
+	{
+		return OperationLog.Fail(this, TEXT("UsesInputItem"), TEXT("Item ID is None."));
+	}
+	return bHasRecipe && ActiveRecipe.Inputs.ContainsByPredicate([ItemId](const FFactoryItemAmount& Item)
+	{
+		return Item.ItemId == ItemId && Item.Quantity > 0;
+	});
+}
+
 void UFactoryProductionComponent::BeginPlay()
 {
 	Super::BeginPlay();

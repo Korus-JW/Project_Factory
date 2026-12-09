@@ -37,6 +37,10 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Factory|Production")
 	FDataTableRowHandle GetSelectedRecipe() const { return SelectedRecipe; }
 
+	/** 현재 적용된 제작법이 해당 품목을 입력 재료로 사용하는지 확인한다. 변경 예약은 제외한다. */
+	UFUNCTION(BlueprintPure, Category = "Factory|Production")
+	bool UsesInputItem(FName ItemId) const;
+
 	/** 변경 예약이 없으면 빈 핸들을 반환한다. */
 	UFUNCTION(BlueprintPure, Category = "Factory|Production")
 	FDataTableRowHandle GetPendingRecipe() const { return PendingRecipe; }

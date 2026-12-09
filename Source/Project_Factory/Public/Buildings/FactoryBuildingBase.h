@@ -153,7 +153,7 @@ public:
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Factory|Building")
 	FName BuildingId = NAME_None;
 
-	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Factory|Building")
+	UPROPERTY(EditDefaultsOnly, BlueprintReadWrite, Category = "Factory|Building")
 	FText BuildingName;
 
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Factory|Building")
