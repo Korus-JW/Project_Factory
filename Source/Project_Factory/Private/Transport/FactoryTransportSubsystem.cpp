@@ -25,6 +25,11 @@ void UFactoryTransportSubsystem::Initialize(FSubsystemCollectionBase& Collection
 void UFactoryTransportSubsystem::Deinitialize()
 {
 	if (GetWorld()) GetWorld()->GetTimerManager().ClearTimer(RefreshTimer);
+	for (const auto& Pair : Routes)
+	{
+		if (IsValid(Pair.Value.SourceBuilding)) Pair.Value.SourceBuilding->TransportSourceRouteIds.Remove(Pair.Key);
+		if (IsValid(Pair.Value.DestinationBuilding)) Pair.Value.DestinationBuilding->TransportDestinationRouteIds.Remove(Pair.Key);
+	}
 	Routes.Reset(); Paths.Reset();
 	Super::Deinitialize();
 }
@@ -109,6 +114,8 @@ bool UFactoryTransportSubsystem::TryRegisterRoute(AFactoryBuildingBase* SourceBu
 	if (!ValidateRequest(Route, FGuid(), Path, OutFailureReason)) return Reject(TEXT("TryRegisterRoute"), Route, OutFailureReason);
 	Route.RouteId = FGuid::NewGuid(); Route.Status = EFactoryTransportRouteStatus::Ready;
 	Routes.Add(Route.RouteId, Route); Paths.Add(Route.RouteId, MoveTemp(Path)); OutRoute = Route;
+	SourceBuilding->TransportSourceRouteIds.AddUnique(Route.RouteId);
+	DestinationBuilding->TransportDestinationRouteIds.AddUnique(Route.RouteId);
 	if (!GetWorld()->GetTimerManager().IsTimerActive(RefreshTimer))
 		GetWorld()->GetTimerManager().SetTimer(RefreshTimer, this, &UFactoryTransportSubsystem::RefreshRoutes, 0.5f, true);
 	UE_LOG(LogFactoryGame, Log, TEXT("Transport route registered [Id=%s]"), *Route.RouteId.ToString());
@@ -129,6 +136,10 @@ bool UFactoryTransportSubsystem::TryUpdateRoute(FGuid RouteId, FName ItemId, AFa
 	FFactoryTransportRoute Route = *Existing; Route.ItemId = ItemId; Route.DestinationBuilding = DestinationBuilding;
 	TArray<FIntPoint> Path;
 	if (!ValidateRequest(Route, RouteId, Path, OutFailureReason)) return Reject(TEXT("TryUpdateRoute"), Route, OutFailureReason);
+	// 검증이 끝난 뒤 이전 목적지에서 제거하여 실패한 수정은 양쪽 목록을 그대로 유지한다.
+	AFactoryBuildingBase* PreviousDestination = Existing->DestinationBuilding;
+	if (IsValid(PreviousDestination)) PreviousDestination->TransportDestinationRouteIds.Remove(RouteId);
+	DestinationBuilding->TransportDestinationRouteIds.AddUnique(RouteId);
 	Route.Status = EFactoryTransportRouteStatus::Ready;
 	Routes.Add(RouteId, Route); Paths.Add(RouteId, MoveTemp(Path)); OutRoute = Route;
 	UE_LOG(LogFactoryGame, Log, TEXT("Transport route updated [Id=%s]"), *RouteId.ToString());
@@ -146,7 +157,10 @@ bool UFactoryTransportSubsystem::RemoveRoute(FGuid RouteId, FText& OutFailureRea
 		FFactoryTransportRoute Missing; Missing.RouteId = RouteId; return Reject(TEXT("RemoveRoute"), Missing, OutFailureReason);
 	}
 	AFactoryBuildingBase* Source = Existing->SourceBuilding;
+	AFactoryBuildingBase* Destination = Existing->DestinationBuilding;
 	Routes.Remove(RouteId); Paths.Remove(RouteId);
+	if (IsValid(Source)) Source->TransportSourceRouteIds.Remove(RouteId);
+	if (IsValid(Destination)) Destination->TransportDestinationRouteIds.Remove(RouteId);
 	if (Routes.IsEmpty()) GetWorld()->GetTimerManager().ClearTimer(RefreshTimer);
 	UE_LOG(LogFactoryGame, Log, TEXT("Transport route removed [Id=%s]"), *RouteId.ToString());
 	OnRoutesChanged.Broadcast(IsValid(Source) ? Source : nullptr);

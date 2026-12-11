@@ -460,7 +460,7 @@ void UTerrainWorldSubsystem::BuildTransportRoadTree(AFactoryBuildingBase* Source
 			Queue.Add(Cell);
 		}
 	}
-	const FIntPoint Steps[] = { FIntPoint(0, 1), FIntPoint(1, 0), FIntPoint(0, -1), FIntPoint(-1, 0) };
+	const FIntPoint TransportRoadSteps[] = { FIntPoint(0, 1), FIntPoint(1, 0), FIntPoint(0, -1), FIntPoint(-1, 0) };
 	for (int32 Index = 0; Index < Queue.Num(); ++Index)
 	{
 		const FIntPoint Cell = Queue[Index];
@@ -470,8 +470,8 @@ void UTerrainWorldSubsystem::BuildTransportRoadTree(AFactoryBuildingBase* Source
 		for (int32 Direction = 0; Direction < 4; ++Direction)
 		{
 			if (!(Road.ConnectionMask & (1 << Direction))) continue;
-			const int64 X = int64(Cell.X) + Steps[Direction].X;
-			const int64 Y = int64(Cell.Y) + Steps[Direction].Y;
+			const int64 X = int64(Cell.X) + TransportRoadSteps[Direction].X;
+			const int64 Y = int64(Cell.Y) + TransportRoadSteps[Direction].Y;
 			if (X < MIN_int32 || X > MAX_int32 || Y < MIN_int32 || Y > MAX_int32) continue;
 			const FIntPoint Next{ int32(X), int32(Y) };
 			if (OutParents.Contains(Next)) continue;

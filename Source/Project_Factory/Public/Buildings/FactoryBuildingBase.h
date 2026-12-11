@@ -199,6 +199,25 @@ protected:
 
 
 private:
+	friend class UFactoryTransportSubsystem;
+
+	/** 이 건물이 출발지인 등록 경로 ID다. 운송 관리 시스템만 변경하며 상태가 무효여도 등록 중이면 유지한다. */
+	UPROPERTY(VisibleInstanceOnly, BlueprintReadOnly, Transient, Category = "Factory|Building|Transport", meta = (AllowPrivateAccess = "true"))
+	TArray<FGuid> TransportSourceRouteIds;
+
+	/** 이 건물이 목적지인 등록 경로 ID다. 운송 관리 시스템만 변경하며 상태가 무효여도 등록 중이면 유지한다. */
+	UPROPERTY(VisibleInstanceOnly, BlueprintReadOnly, Transient, Category = "Factory|Building|Transport", meta = (AllowPrivateAccess = "true"))
+	TArray<FGuid> TransportDestinationRouteIds;
+public:
+	/** 현재 등록된 출발 경로 ID의 복사본을 반환한다. */
+	UFUNCTION(BlueprintPure, Category = "Factory|Building|Transport")
+	TArray<FGuid> GetTransportSourceRouteIds() const { return TransportSourceRouteIds; }
+
+	/** 현재 등록된 도착 경로 ID의 복사본을 반환한다. */
+	UFUNCTION(BlueprintPure, Category = "Factory|Building|Transport")
+	TArray<FGuid> GetTransportDestinationRouteIds() const { return TransportDestinationRouteIds; }
+
+private:
 	UPROPERTY(Transient)
 	bool bPlacementPreview = false;
 
