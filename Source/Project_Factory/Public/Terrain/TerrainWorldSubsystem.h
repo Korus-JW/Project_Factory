@@ -18,6 +18,10 @@ class PROJECT_FACTORY_API UTerrainWorldSubsystem : public UWorldSubsystem
 	GENERATED_BODY()
 
 public:
+	/** 현재 월드에 실제 배치 등록된 건물인지 확인한다. */
+	bool IsRegisteredBuilding(AFactoryBuildingBase* Building) const;
+	/** 모든 출구에서 도달 가능한 도로와 최단 경로의 이전 셀을 수집한다. 시작 셀은 자신을 가리킨다. */
+	void BuildTransportRoadTree(AFactoryBuildingBase* Source, TMap<FIntPoint, FIntPoint>& OutParents) const;
 	/** 출발 건물의 출구와 도로로 이어진 입구가 있고, 현재 제작법에서 품목을 소비하는 건물을 반환한다.
 	 * 저장 한도와 남은 공간은 검사하지 않는다. UI를 열거나 품목을 바꿀 때 호출한다. */
 	UFUNCTION(BlueprintCallable, Category = "Factory|Transport")

@@ -17,40 +17,8 @@ TArray<AFactoryBuildingBase*> UTerrainWorldSubsystem::GetTransportDestinationCan
 			FString::Printf(TEXT("Source=%s Item=%s"), *GetPathNameSafe(SourceBuilding), *ItemId.ToString()));
 		return Result;
 	}
-	// 모든 출구에서 한 번만 탐색하여 연결된 도로 셀을 모은다.
-	TSet<FIntPoint> Visited;
-	TArray<FIntPoint> Queue;
-	for (const FIntPoint& Cell : GetRegisteredBuildingRoadPorts(SourceBuilding, false))
-	{
-		if (IsValid(GetRoadNetworkAtCell(Cell)) && !Visited.Contains(Cell))
-		{
-			Visited.Add(Cell);
-			Queue.Add(Cell);
-		}
-	}
-	const FIntPoint Steps[] = { FIntPoint(0, 1), FIntPoint(1, 0), FIntPoint(0, -1), FIntPoint(-1, 0) };
-	for (int32 Index = 0; Index < Queue.Num(); ++Index)
-	{
-		const FIntPoint Cell = Queue[Index];
-		const auto* Owner = GetRoadNetworkAtCell(Cell);
-		FRoadCellData Road;
-		if (!IsValid(Owner) || !Owner->GetRoad(Cell, Road)) continue;
-		for (int32 Direction = 0; Direction < 4; ++Direction)
-		{
-			if (!(Road.ConnectionMask & (1 << Direction))) continue;
-			const int64 X = int64(Cell.X) + Steps[Direction].X;
-			const int64 Y = int64(Cell.Y) + Steps[Direction].Y;
-			if (X < MIN_int32 || X > MAX_int32 || Y < MIN_int32 || Y > MAX_int32) continue;
-			const FIntPoint Next{ int32(X), int32(Y) };
-			if (Visited.Contains(Next)) continue;
-			const auto* NextOwner = GetRoadNetworkAtCell(Next);
-			FRoadCellData NextRoad;
-			if (!IsValid(NextOwner) || !NextOwner->GetRoad(Next, NextRoad)
-				|| !(NextRoad.ConnectionMask & (1 << ((Direction + 2) % 4)))) continue;
-			Visited.Add(Next);
-			Queue.Add(Next);
-		}
-	}
+	TMap<FIntPoint, FIntPoint> Visited;
+	BuildTransportRoadTree(SourceBuilding, Visited);
 	for (const auto& Pair : RegisteredBuildingCells)
 	{
 		auto* Candidate = Pair.Key.Get();
@@ -477,4 +445,48 @@ void UTerrainWorldSubsystem::ReleaseRoadCell(FIntPoint Cell, ARoadNetworkActor* 
 {
  const auto* Entry = RoadOwners.Find(Cell);
  if (Entry && *Entry == TWeakObjectPtr<ARoadNetworkActor>(Owner)) RoadOwners.Remove(Cell);
+}
+
+void UTerrainWorldSubsystem::BuildTransportRoadTree(AFactoryBuildingBase* Source, TMap<FIntPoint, FIntPoint>& OutParents) const
+{
+	// 모든 출구에서 한 번만 탐색하여 연결된 도로 셀을 모은다.
+	OutParents.Reset();
+	TArray<FIntPoint> Queue;
+	for (const FIntPoint& Cell : GetRegisteredBuildingRoadPorts(Source, false))
+	{
+		if (IsValid(GetRoadNetworkAtCell(Cell)) && !OutParents.Contains(Cell))
+		{
+			OutParents.Add(Cell, Cell);
+			Queue.Add(Cell);
+		}
+	}
+	const FIntPoint Steps[] = { FIntPoint(0, 1), FIntPoint(1, 0), FIntPoint(0, -1), FIntPoint(-1, 0) };
+	for (int32 Index = 0; Index < Queue.Num(); ++Index)
+	{
+		const FIntPoint Cell = Queue[Index];
+		const auto* Owner = GetRoadNetworkAtCell(Cell);
+		FRoadCellData Road;
+		if (!IsValid(Owner) || !Owner->GetRoad(Cell, Road)) continue;
+		for (int32 Direction = 0; Direction < 4; ++Direction)
+		{
+			if (!(Road.ConnectionMask & (1 << Direction))) continue;
+			const int64 X = int64(Cell.X) + Steps[Direction].X;
+			const int64 Y = int64(Cell.Y) + Steps[Direction].Y;
+			if (X < MIN_int32 || X > MAX_int32 || Y < MIN_int32 || Y > MAX_int32) continue;
+			const FIntPoint Next{ int32(X), int32(Y) };
+			if (OutParents.Contains(Next)) continue;
+			const auto* NextOwner = GetRoadNetworkAtCell(Next);
+			FRoadCellData NextRoad;
+			if (!IsValid(NextOwner) || !NextOwner->GetRoad(Next, NextRoad)
+				|| !(NextRoad.ConnectionMask & (1 << ((Direction + 2) % 4)))) continue;
+			OutParents.Add(Next, Cell);
+			Queue.Add(Next);
+		}
+	}
+}
+
+bool UTerrainWorldSubsystem::IsRegisteredBuilding(AFactoryBuildingBase* Building) const
+{
+	return IsValid(Building) && Building->GetWorld() == GetWorld() && !Building->IsPlacementPreview()
+		&& RegisteredBuildingCells.Contains(TWeakObjectPtr<AFactoryBuildingBase>(Building));
 }
