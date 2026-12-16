@@ -1,5 +1,6 @@
 #include "Terrain/TerrainWorldSubsystem.h"
 #include "Roads/RoadNetworkActor.h"
+#include "Algo/Reverse.h"
 
 #include "Terrain/TerrainDataLibrary.h"
 #include "Engine/Engine.h"
@@ -17,27 +18,37 @@ TArray<AFactoryBuildingBase*> UTerrainWorldSubsystem::GetTransportDestinationCan
 			FString::Printf(TEXT("Source=%s Item=%s"), *GetPathNameSafe(SourceBuilding), *ItemId.ToString()));
 		return Result;
 	}
-	TMap<FIntPoint, FIntPoint> Visited;
-	BuildTransportRoadTree(SourceBuilding, Visited);
-	for (const auto& Pair : RegisteredBuildingCells)
+	// 도로로 연결된 건물만 저장하고 현재 제작법은 조회 시점마다 검사한다.
+	const FBuildingKey SourceKey(SourceBuilding);
+	if (!ReachableBuildings.Contains(SourceKey))
 	{
-		auto* Candidate = Pair.Key.Get();
-		if (!IsValid(Candidate) || Candidate == SourceBuilding || Candidate->IsPlacementPreview()) continue;
-		const auto* Production = Candidate->FindComponentByClass<UFactoryProductionComponent>();
-		if (!Production || !Production->UsesInputItem(ItemId)) continue;
-		for (const auto& Entrance : GetRegisteredBuildingRoadPorts(Candidate, true))
+		auto& Reachable = ReachableBuildings.Add(SourceKey);
+		const auto& Visited = GetTransportRoadTree(SourceBuilding);
+		for (const auto& Pair : RegisteredBuildingCells)
 		{
-			if (Visited.Contains(Entrance))
+			auto* Candidate = Pair.Key.Get();
+			if (!Candidate || Candidate == SourceBuilding) continue;
+			for (const auto& Entrance : GetRegisteredBuildingRoadPorts(Candidate, true))
 			{
-				Result.Add(Candidate);
-				break;
+				if (Visited.Contains(Entrance))
+				{
+					Reachable.Add(Pair.Key);
+					break;
+				}
 			}
 		}
 	}
+	for (const auto& Key : ReachableBuildings.FindChecked(SourceKey))
+	{
+		auto* Candidate = Key.Get();
+		if (!Candidate || Candidate->IsPlacementPreview()) continue;
+		const auto* Production = Candidate->FindComponentByClass<UFactoryProductionComponent>();
+		if (Production && Production->UsesInputItem(ItemId)) Result.Add(Candidate);
+	}
 	Result.Sort([](const AFactoryBuildingBase& A, const AFactoryBuildingBase& B) { return A.GetPathName() < B.GetPathName(); });
 	OperationLog.Succeed(TEXT("GetTransportDestinationCandidates"));
-	UE_LOG(LogFactoryGame, Log, TEXT("Transport destination candidates queried [Source=%s Item=%s Candidates=%d ReachableRoadCells=%d]"),
-		*SourceBuilding->GetPathName(), *ItemId.ToString(), Result.Num(), Visited.Num());
+	UE_LOG(LogFactoryGame, Log, TEXT("Transport destination candidates queried [Source=%s Item=%s Candidates=%d]"),
+		*SourceBuilding->GetPathName(), *ItemId.ToString(), Result.Num());
 	return Result;
 }
 
@@ -178,6 +189,7 @@ void UTerrainWorldSubsystem::ClearMap()
 		if (Owner.IsValid()) Owner->ClearRoads();
 	}
 	RoadOwners.Empty();
+	InvalidateTransportPaths();
 	OccupiedCells.Empty();
 	RegisteredBuildingCells.Empty();
 	BuildingRoadPorts.Empty();
@@ -266,6 +278,7 @@ bool UTerrainWorldSubsystem::TryRegisterBuilding(AFactoryBuildingBase* Building,
 	}
 	// 이벤트 처리 중 등록 정보가 변경되어도 전달 배열이 유효하도록 지역 복사본을 유지한다.
 	RegisteredBuildingCells.Add(Building, Cells);
+	ReachableBuildings.Reset();
 	for (int32 I = 0; I < PortCells.Num(); ++I) BuildingRoadPorts.FindOrAdd(PortCells[I]).Add(Ports[I]);
 	RegisteredPortCells.Add(Building, PortCells);
 	RefreshRoadsAtPorts(PortCells);
@@ -295,6 +308,10 @@ bool UTerrainWorldSubsystem::UnregisterBuilding(AFactoryBuildingBase* Building)
 		}
 	}
 	RegisteredBuildingCells.Remove(Key);
+	ReachableBuildings.Reset();
+	if (TreeSource == Key) TreeSource.Reset();
+	for (auto It = TransportPaths.CreateIterator(); It; ++It)
+		if (It.Key().Key == Key || It.Key().Value == Key) It.RemoveCurrent();
 	TArray<FIntPoint> PortCells;
 	RegisteredPortCells.RemoveAndCopyValue(Key, PortCells);
 	for (const FIntPoint& Cell : PortCells)
@@ -438,17 +455,61 @@ bool UTerrainWorldSubsystem::TryOccupyRoadCell(FIntPoint Cell, ARoadNetworkActor
  if (!CanPlaceRoad(Cell, EFactoryLogLevel::Log)) return false;
  OperationLog.Succeed(TEXT("TryOccupyRoadCell"));
  RoadOwners.Add(Cell, Owner);
+ InvalidateTransportPaths();
  return true;
 }
 
 void UTerrainWorldSubsystem::ReleaseRoadCell(FIntPoint Cell, ARoadNetworkActor* Owner)
 {
  const auto* Entry = RoadOwners.Find(Cell);
- if (Entry && *Entry == TWeakObjectPtr<ARoadNetworkActor>(Owner)) RoadOwners.Remove(Cell);
+ if (Entry && *Entry == TWeakObjectPtr<ARoadNetworkActor>(Owner))
+ {
+	 RoadOwners.Remove(Cell);
+	 InvalidateTransportPaths();
+ }
 }
 
-void UTerrainWorldSubsystem::BuildTransportRoadTree(AFactoryBuildingBase* Source, TMap<FIntPoint, FIntPoint>& OutParents) const
+void UTerrainWorldSubsystem::InvalidateTransportPaths()
 {
+	TreeSource.Reset();
+	TreeParents.Reset();
+	TransportPaths.Reset();
+	ReachableBuildings.Reset();
+}
+
+const TArray<FIntPoint>& UTerrainWorldSubsystem::GetTransportRoadPath(AFactoryBuildingBase* Source, AFactoryBuildingBase* Destination) const
+{
+	const TPair<FBuildingKey, FBuildingKey> Key(Source, Destination);
+	if (const auto* Cached = TransportPaths.Find(Key)) return *Cached;
+	auto& OutPath = TransportPaths.Add(Key);
+	const auto& Parents = GetTransportRoadTree(Source);
+	// 여러 입구 중 셀 개수가 가장 적은 경로를 선택한다.
+	for (const auto& Entrance : GetRegisteredBuildingRoadPorts(Destination, true))
+	{
+		if (!Parents.Contains(Entrance)) continue;
+		TArray<FIntPoint> Path;
+		FIntPoint Cell = Entrance;
+		while (true)
+		{
+			Path.Add(Cell);
+			const FIntPoint Parent = Parents.FindChecked(Cell);
+			if (Parent == Cell) break;
+			Cell = Parent;
+		}
+		Algo::Reverse(Path);
+		if (OutPath.IsEmpty() || Path.Num() < OutPath.Num()) OutPath = MoveTemp(Path);
+	}
+	return OutPath;
+}
+
+const TMap<FIntPoint, FIntPoint>& UTerrainWorldSubsystem::GetTransportRoadTree(AFactoryBuildingBase* Source) const
+{
+	if (TreeSource.IsValid() && TreeSource.Get() == Source) return TreeParents;
+	TreeSource = Source;
+	auto& OutParents = TreeParents;
+#if WITH_DEV_AUTOMATION_TESTS
+	++TransportSearchCount;
+#endif
 	// 모든 출구에서 한 번만 탐색하여 연결된 도로 셀을 모은다.
 	OutParents.Reset();
 	TArray<FIntPoint> Queue;
@@ -483,6 +544,7 @@ void UTerrainWorldSubsystem::BuildTransportRoadTree(AFactoryBuildingBase* Source
 			Queue.Add(Next);
 		}
 	}
+	return TreeParents;
 }
 
 bool UTerrainWorldSubsystem::IsRegisteredBuilding(AFactoryBuildingBase* Building) const

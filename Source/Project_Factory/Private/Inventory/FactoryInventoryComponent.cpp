@@ -45,7 +45,88 @@ int32 UFactoryInventoryComponent::GetCapacity(EFactoryInventorySlot Slot, FName 
 
 int32 UFactoryInventoryComponent::GetFreeSpace(EFactoryInventorySlot Slot, FName ItemId) const
 {
-	return FMath::Max(0, GetCapacity(Slot, ItemId) - GetQuantity(Slot, ItemId));
+	const int32 Space = FMath::Max(0, GetCapacity(Slot, ItemId) - GetQuantity(Slot, ItemId));
+	return Slot == EFactoryInventorySlot::Input ? FMath::Max(0, Space - ReservedByItem.FindRef(ItemId)) : Space;
+}
+
+int32 UFactoryInventoryComponent::GetReservedQuantity(FName ItemId) const
+{
+	if (ItemId.IsNone())
+	{
+		OperationLog.Fail(this, TEXT("GetReservedQuantity"), TEXT("Item ID is None."));
+		return 0;
+	}
+	OperationLog.Succeed(TEXT("GetReservedQuantity"));
+	return ReservedByItem.FindRef(ItemId);
+}
+
+int32 UFactoryInventoryComponent::GetReservableSpace(FName ItemId) const
+{
+	return GetFreeSpace(EFactoryInventorySlot::Input, ItemId);
+}
+
+bool UFactoryInventoryComponent::TryReserveIncoming(FName ItemId, int32 RequestedQuantity, FGuid& OutReservationId, int32& OutReservedQuantity)
+{
+	if (!ReserveIncomingInternal(ItemId, RequestedQuantity, OutReservationId, OutReservedQuantity)) return false;
+	OnInventoryChanged.Broadcast(TArray<FFactoryInventoryChange>{ { EFactoryInventorySlot::Input, ItemId } });
+	return true;
+}
+
+bool UFactoryInventoryComponent::ReserveIncomingInternal(FName ItemId, int32 RequestedQuantity, FGuid& OutReservationId, int32& OutReservedQuantity)
+{
+	OutReservationId.Invalidate();
+	OutReservedQuantity = 0;
+	if (ItemId.IsNone() || RequestedQuantity <= 0)
+	{
+		return OperationLog.Fail(this, TEXT("TryReserveIncoming"), TEXT("Empty item ID or non-positive request."),
+			FString::Printf(TEXT("Item=%s Requested=%d"), *ItemId.ToString(), RequestedQuantity));
+	}
+	const int32 Amount = FMath::Min(RequestedQuantity, GetReservableSpace(ItemId));
+	if (Amount == 0)
+	{
+		return OperationLog.Fail(this, TEXT("TryReserveIncoming"), TEXT("No unreserved input space for ") + ItemId.ToString(),
+			FString::Printf(TEXT("Requested=%d"), RequestedQuantity), EFactoryLogLevel::Verbose);
+	}
+	OperationLog.Succeed(TEXT("TryReserveIncoming"));
+	OutReservationId = FGuid::NewGuid();
+	OutReservedQuantity = Amount;
+	FFactoryItemAmount& Entry = IncomingReservations.Add(OutReservationId);
+	Entry.ItemId = ItemId;
+	Entry.Quantity = Amount;
+	ReservedByItem.FindOrAdd(ItemId) += Amount;
+	UE_LOG(LogFactoryGame, Verbose, TEXT("Incoming reserved [Inventory=%s Id=%s Item=%s Requested=%d Reserved=%d]"),
+		*GetPathName(), *OutReservationId.ToString(), *ItemId.ToString(), RequestedQuantity, Amount);
+	return true;
+}
+
+bool UFactoryInventoryComponent::CancelReservation(FGuid ReservationId)
+{
+	return ResolveReservation(ReservationId, false);
+}
+
+bool UFactoryInventoryComponent::CompleteReservation(FGuid ReservationId)
+{
+	return ResolveReservation(ReservationId, true);
+}
+
+bool UFactoryInventoryComponent::ResolveReservation(FGuid ReservationId, bool bDeliver)
+{
+	const FName Operation = bDeliver ? TEXT("CompleteReservation") : TEXT("CancelReservation");
+	FFactoryItemAmount Entry;
+	if (!IncomingReservations.RemoveAndCopyValue(ReservationId, Entry))
+	{
+		return OperationLog.Fail(this, Operation, TEXT("Unknown or already resolved reservation."), ReservationId.ToString());
+	}
+	OperationLog.Succeed(Operation);
+	int32& Reserved = ReservedByItem.FindChecked(Entry.ItemId);
+	Reserved -= Entry.Quantity;
+	if (Reserved == 0) ReservedByItem.Remove(Entry.ItemId);
+	// 예약 시 실제 수량과 예약량의 합을 제한하므로 한도가 낮아져도 전량을 안전하게 전환할 수 있다.
+	if (bDeliver) InputItems.FindOrAdd(Entry.ItemId) += Entry.Quantity;
+	UE_LOG(LogFactoryGame, Verbose, TEXT("%s succeeded [Inventory=%s Id=%s Item=%s Quantity=%d]"),
+		*Operation.ToString(), *GetPathName(), *ReservationId.ToString(), *Entry.ItemId.ToString(), Entry.Quantity);
+	OnInventoryChanged.Broadcast(TArray<FFactoryInventoryChange>{ { EFactoryInventorySlot::Input, Entry.ItemId } });
+	return true;
 }
 
 TArray<FFactoryItemAmount> UFactoryInventoryComponent::GetItems(EFactoryInventorySlot Slot) const

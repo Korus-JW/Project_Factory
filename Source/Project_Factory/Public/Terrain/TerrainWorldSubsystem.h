@@ -20,8 +20,11 @@ class PROJECT_FACTORY_API UTerrainWorldSubsystem : public UWorldSubsystem
 public:
 	/** 현재 월드에 실제 배치 등록된 건물인지 확인한다. */
 	bool IsRegisteredBuilding(AFactoryBuildingBase* Building) const;
-	/** 모든 출구에서 도달 가능한 도로와 최단 경로의 이전 셀을 수집한다. 시작 셀은 자신을 가리킨다. */
-	void BuildTransportRoadTree(AFactoryBuildingBase* Source, TMap<FIntPoint, FIntPoint>& OutParents) const;
+	/** 도로가 바뀌기 전까지 건물 쌍별 최단 경로와 단절 결과를 재사용한다. */
+	const TArray<FIntPoint>& GetTransportRoadPath(AFactoryBuildingBase* Source, AFactoryBuildingBase* Destination) const;
+#if WITH_DEV_AUTOMATION_TESTS
+	mutable int32 TransportSearchCount = 0;
+#endif
 	/** 출발 건물의 출구와 도로로 이어진 입구가 있고, 현재 제작법에서 품목을 소비하는 건물을 반환한다.
 	 * 저장 한도와 남은 공간은 검사하지 않는다. UI를 열거나 품목을 바꿀 때 호출한다. */
 	UFUNCTION(BlueprintCallable, Category = "Factory|Transport")
@@ -124,6 +127,14 @@ public:
 	virtual void Deinitialize() override;
 
 private:
+	using FBuildingKey = TWeakObjectPtr<AFactoryBuildingBase>;
+	mutable TMap<TPair<FBuildingKey, FBuildingKey>, TArray<FIntPoint>> TransportPaths;
+	// 전체 도로 탐색 트리는 최근 출발지 하나만 유지한다.
+	mutable TMap<FBuildingKey, TArray<FBuildingKey>> ReachableBuildings;
+	mutable FBuildingKey TreeSource;
+	mutable TMap<FIntPoint, FIntPoint> TreeParents;
+	const TMap<FIntPoint, FIntPoint>& GetTransportRoadTree(AFactoryBuildingBase* Source) const;
+	void InvalidateTransportPaths();
 	FFactoryOperationLog OperationLog;
 	struct FRegisteredRoadPort
 	{
