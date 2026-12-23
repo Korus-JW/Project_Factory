@@ -47,6 +47,8 @@ public:
 	/** 등록된 입구 또는 출구의 도로 셀을 모두 반환한다. */
 	UFUNCTION(BlueprintPure, Category = "Factory|Terrain|Road")
 	TArray<FIntPoint> GetRegisteredBuildingRoadPorts(AFactoryBuildingBase* Building, bool bEntrance) const;
+	/** 선택한 도로 셀에서 해당 건물의 등록된 연결점 쪽으로 향하는 단위 방향이다. */
+	FVector GetPortFacingBuilding(AFactoryBuildingBase* Building, FIntPoint RoadCell, bool bEntrance) const;
 	UFUNCTION(BlueprintPure, Category = "Factory|Terrain|Road")
 	ARoadNetworkActor* GetRoadNetworkAtCell(FIntPoint GridCoordinate) const;
 

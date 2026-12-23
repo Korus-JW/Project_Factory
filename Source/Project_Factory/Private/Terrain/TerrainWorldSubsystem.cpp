@@ -359,6 +359,24 @@ TArray<FIntPoint> UTerrainWorldSubsystem::GetRegisteredBuildingRoadPorts(AFactor
 	return Result;
 }
 
+FVector UTerrainWorldSubsystem::GetPortFacingBuilding(AFactoryBuildingBase* Building, FIntPoint RoadCell, bool bEntrance) const
+{
+	if (const auto* Ports = BuildingRoadPorts.Find(RoadCell))
+	{
+		for (const auto& Port : *Ports)
+		{
+			if (Port.Building.Get() != Building || Port.bEntrance != bEntrance) continue;
+			if (Port.Mask & 1) return FVector::RightVector;
+			if (Port.Mask & 2) return FVector::ForwardVector;
+			if (Port.Mask & 4) return -FVector::RightVector;
+			if (Port.Mask & 8) return -FVector::ForwardVector;
+		}
+	}
+	UE_LOG(LogFactoryGame, Warning, TEXT("GetPortFacingBuilding missing port [Building=%s Cell=%s Entrance=%d]"),
+		*GetNameSafe(Building), *RoadCell.ToString(), bEntrance);
+	return FVector::ZeroVector;
+}
+
 bool UTerrainWorldSubsystem::GetRegisteredBuildingRoadPort(AFactoryBuildingBase* Building,
 	bool bEntrance, FIntPoint& OutRoadCell) const
 {

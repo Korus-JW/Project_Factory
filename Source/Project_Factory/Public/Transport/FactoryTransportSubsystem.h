@@ -7,6 +7,17 @@
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnFactoryRoutesChanged, AFactoryBuildingBase*, SourceBuilding);
 
+/** 직선 또는 원호 한 구간. 길이와 높이는 cm, 회전각은 라디안이다. */
+struct FFactoryLaneSegment
+{
+	FVector Start;
+	FVector Forward;
+	double Radius = 0;
+	double Angle = 0;
+	double Rise = 0;
+	double EndDistance = 0;
+};
+
 /** 한 번 출고한 화물이다. 출발 후에는 경로 수정과 독립적으로 이동한다. */
 USTRUCT(BlueprintType)
 struct PROJECT_FACTORY_API FFactoryShipment
@@ -23,9 +34,20 @@ struct PROJECT_FACTORY_API FFactoryShipment
 	UPROPERTY(BlueprintReadOnly) float Progress = 0;
 	UPROPERTY(BlueprintReadOnly) bool bAwaitingReturn = false;
 	FGuid ReservationId;
-	double Elapsed = 0;
+	// 정지 중에도 출발 당시 속도와 누적 거리(cm)를 유지한다.
+	UPROPERTY(BlueprintReadOnly) double TraveledDistance = 0;
+	UPROPERTY(BlueprintReadOnly) bool bPaused = false;
+	// 이번 단계의 이동 한도 안에서 전진하고 끝에 도달했는지 반환한다.
+	bool Advance(double DeltaSeconds, double TotalDistance, double AvailableDistance);
 	// 출발 당시 도로 높이와 입출구 위치를 보존한다.
-	TArray<FVector> TravelPoints;
+	TArray<FFactoryLaneSegment> LaneSegments;
+	void BuildLanePath(TConstArrayView<FVector> Points, FVector EntryDirection, FVector ExitDirection);
+	double GetLaneLength() const { return LaneSegments.IsEmpty() ? 0.0 : LaneSegments.Last().EndDistance; }
+	/** 출발 시 저장한 셀과 입출구만으로 현재 우측 차선의 위치와 접선을 구한다. */
+	FTransform GetLaneTransform() const;
+	FTransform GetLaneTransformAt(double Distance) const;
+	/** 수동 정지와 구분되는 도로 진입 대기 상태다. */
+	UPROPERTY(BlueprintReadOnly) bool bWaitingForTraffic = false;
 };
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnFactoryShipmentStarted, const FFactoryShipment&, Shipment);
@@ -40,6 +62,12 @@ public:
 	/** 월드 전체 트럭에 적용할 메시다. 비우면 기본 도형을 사용한다. */
 	UFUNCTION(BlueprintCallable, Category = "Factory|Transport")
 	void SetTruckMesh(UStaticMesh* Mesh);
+	/** 개별 화물을 정지하거나 재개한다. 입고 예약은 그대로 유지한다. */
+	UFUNCTION(BlueprintCallable, Category = "Factory|Transport")
+	bool SetShipmentPaused(FGuid ShipmentId, bool bPaused);
+	/** 운송을 취소하고 입고 예약을 해제한 후 출발지로 반환한다. */
+	UFUNCTION(BlueprintCallable, Category = "Factory|Transport")
+	bool CancelShipment(FGuid ShipmentId);
 	/** 현재 월드의 트럭 성능으로 선택한 경로에 화물 한 건을 발송한다. */
 	UFUNCTION(BlueprintCallable, Category = "Factory|Transport")
 	bool TryDispatchShipment(FGuid RouteId, FFactoryShipment& OutShipment, FText& OutFailureReason);
@@ -105,16 +133,18 @@ public:
 	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
 	virtual void Deinitialize() override;
 private:
+	TSharedPtr<class FFactoryRoadTraffic> Traffic;
 	UPROPERTY(Transient) TObjectPtr<UStaticMesh> TruckMesh;
 	UPROPERTY(Transient) TObjectPtr<class AFactoryTruckRenderer> TruckRenderer;
 	TArray<FTransform> TruckPoses;
+	void RefreshTruckPoses();
 	bool bRendererSpawnFailed = false;
 	void PrepareTravelPoints(FFactoryShipment& Cargo);
 	int32 TruckCapacity = 10;
 	float TruckSpeed = 500.0f;
 	UPROPERTY(Transient) TMap<FGuid, FFactoryShipment> Shipments;
 	bool bProcessingShipment = false;
-	void FinishShipment(FFactoryShipment Shipment);
+	void FinishShipment(FFactoryShipment Shipment, bool bCancelled = false);
 	UPROPERTY(Transient) TMap<FGuid, FFactoryTransportRoute> Routes;
 	TMap<FGuid, TArray<FIntPoint>> Paths;
 	FTimerHandle RefreshTimer;

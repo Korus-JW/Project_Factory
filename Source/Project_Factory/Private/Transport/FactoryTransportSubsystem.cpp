@@ -1,5 +1,7 @@
 #include "Transport/FactoryTransportSubsystem.h"
 #include "Transport/FactoryTruckRenderer.h"
+#include "Transport/FactoryRoadTraffic.h"
+#include "Algo/BinarySearch.h"
 #include "Engine/StaticMesh.h"
 #include "Buildings/FactoryBuildingBase.h"
 #include "Inventory/FactoryInventoryComponent.h"
@@ -23,6 +25,7 @@ void UFactoryTransportSubsystem::Initialize(FSubsystemCollectionBase& Collection
 {
 	Super::Initialize(Collection);
 	Collection.InitializeDependency<UTerrainWorldSubsystem>();
+	Traffic = MakeShared<FFactoryRoadTraffic>();
 }
 
 void UFactoryTransportSubsystem::Deinitialize()
@@ -35,6 +38,7 @@ void UFactoryTransportSubsystem::Deinitialize()
 			Cargo.DestinationBuilding->Inventory->CancelReservation(Cargo.ReservationId);
 	}
 	Shipments.Reset();
+	Traffic.Reset();
 	// 월드 종료 단계에서는 월드가 소유한 표시 액터도 함께 정리된다.
 	TruckRenderer = nullptr;
 	if (GetWorld()) GetWorld()->GetTimerManager().ClearTimer(RefreshTimer);
@@ -65,19 +69,36 @@ bool UFactoryTransportSubsystem::SetTruckStats(int32 NewCapacity, float NewSpeed
 	return true;
 }
 
+namespace
+{
+	// 기본 차체는 범퍼까지 155cm, 바퀴까지 71.5cm이다. 메시 원점의 편차도 포함한다.
+	FVector2D TruckExtent(const UStaticMesh* Mesh)
+	{
+		FVector2D Size(155.,72.);
+		if (Mesh)
+		{
+			const FBox Bounds = Mesh->GetBoundingBox();
+			Size.X = FMath::Max(Size.X,FMath::Max(FMath::Abs(Bounds.Min.X),FMath::Abs(Bounds.Max.X)));
+			Size.Y = FMath::Max(Size.Y,FMath::Max(FMath::Abs(Bounds.Min.Y),FMath::Abs(Bounds.Max.Y)));
+		}
+		return Size;
+	}
+}
+
 bool UFactoryTransportSubsystem::TryDispatchShipment(FGuid RouteId, FFactoryShipment& OutShipment,
 	FText& OutFailureReason)
 {
 	OutShipment = FFactoryShipment();
 	OutFailureReason = FText::GetEmpty();
-	auto Fail = [&](const FText& Reason)
+	auto Fail = [&](const FText& Reason, bool bKeepPriority = false)
 	{
+		if (!bKeepPriority && Traffic) Traffic->ForgetDeparture(RouteId);
 		OutFailureReason = Reason;
 		UE_LOG(LogFactoryGame, Verbose, TEXT("TryDispatchShipment skipped [Route=%s Capacity=%d Speed=%g]: %s"),
 			*RouteId.ToString(), TruckCapacity, TruckSpeed, *Reason.ToString());
 		return false;
 	};
-	if (bProcessingShipment) return Fail(INVTEXT("Shipment processing already in progress."));
+	if (bProcessingShipment) return Fail(INVTEXT("Shipment processing already in progress."),true);
 	const auto* Found = Routes.Find(RouteId);
 	if (!Found) return Fail(INVTEXT("Unknown route ID."));
 	TGuardValue<bool> Guard(bProcessingShipment, true);
@@ -96,15 +117,7 @@ bool UFactoryTransportSubsystem::TryDispatchShipment(FGuid RouteId, FFactoryShip
 	}
 	const int32 Stock = Source->GetQuantity(EFactoryInventorySlot::Output, Route.ItemId);
 	if (Stock <= 0) return Fail(INVTEXT("No output stock."));
-	if (!Destination->ReserveIncomingInternal(Route.ItemId, FMath::Min(Stock, TruckCapacity), Cargo.ReservationId, Cargo.Quantity))
-	{
-		OutFailureReason = INVTEXT("No available input space.");
-		return false;
-	}
-	// 예약부터 출고 및 등록까지 외부 이벤트 없이 처리해 중간에 재고가 바뀌지 않도록 한다.
-	int32& Remaining = Source->OutputItems.FindChecked(Route.ItemId);
-	Remaining -= Cargo.Quantity;
-	if (!Remaining) Source->OutputItems.Remove(Route.ItemId);
+	if (Destination->GetReservableSpace(Route.ItemId) <= 0) return Fail(INVTEXT("No available input space."));
 	Cargo.ShipmentId = FGuid::NewGuid();
 	Cargo.RouteId = RouteId;
 	Cargo.SourceBuilding = Route.SourceBuilding;
@@ -113,6 +126,20 @@ bool UFactoryTransportSubsystem::TryDispatchShipment(FGuid RouteId, FFactoryShip
 	Cargo.Path.Append(Path);
 	Cargo.MoveSpeed = TruckSpeed;
 	PrepareTravelPoints(Cargo);
+	if (Cargo.LaneSegments.Num() != Cargo.Path.Num() || Cargo.GetLaneLength() <= 0)
+		return Fail(INVTEXT("Invalid lane path."));
+	if (!Traffic->Enter(Cargo,*GetWorld()->GetSubsystem<UTerrainWorldSubsystem>(),TruckExtent(TruckMesh)))
+		return Fail(INVTEXT("Truck departure blocked by traffic."),true);
+	if (!Destination->ReserveIncomingInternal(Route.ItemId, FMath::Min(Stock, TruckCapacity), Cargo.ReservationId, Cargo.Quantity))
+	{
+		Traffic->Leave(Cargo.ShipmentId);
+		OutFailureReason = INVTEXT("No available input space.");
+		return false;
+	}
+	// 예약부터 출고 및 등록까지 외부 이벤트 없이 처리해 중간에 재고가 바뀌지 않도록 한다.
+	int32& Remaining = Source->OutputItems.FindChecked(Route.ItemId);
+	Remaining -= Cargo.Quantity;
+	if (!Remaining) Source->OutputItems.Remove(Route.ItemId);
 	Shipments.Add(Cargo.ShipmentId, Cargo);
 	OutShipment = Cargo;
 	UE_LOG(LogFactoryGame, Verbose, TEXT("Shipment dispatched [Id=%s Route=%s Item=%s Quantity=%d]"),
@@ -132,6 +159,11 @@ TArray<FFactoryShipment> UFactoryTransportSubsystem::GetActiveShipments() const
 
 void UFactoryTransportSubsystem::SetTruckMesh(UStaticMesh* Mesh)
 {
+	if (Traffic && !Traffic->Fits(TruckExtent(Mesh)))
+	{
+		UE_LOG(LogFactoryGame,Warning,TEXT("SetTruckMesh rejected: larger than active traffic clearance [Mesh=%s]"),*GetNameSafe(Mesh));
+		return;
+	}
 	TruckMesh = Mesh;
 	UE_LOG(LogFactoryGame, Log, TEXT("Truck mesh set [Mesh=%s]"), *GetNameSafe(Mesh));
 }
@@ -139,84 +171,180 @@ void UFactoryTransportSubsystem::SetTruckMesh(UStaticMesh* Mesh)
 void UFactoryTransportSubsystem::PrepareTravelPoints(FFactoryShipment& Cargo)
 {
 	const auto* Terrain = GetWorld()->GetSubsystem<UTerrainWorldSubsystem>();
+	TArray<FVector> Points;
+	Points.Reserve(Cargo.Path.Num());
 	for (const auto& Cell : Cargo.Path)
 	{
 		const auto* Road = Terrain->GetRoadNetworkAtCell(Cell);
-		Cargo.TravelPoints.Add(Terrain->GridToWorld(Cell, true, IsValid(Road) ? Road->SurfaceZ : 0.f));
-	}
-	// 같은 도로 셀을 공유하면 셀 양쪽의 실제 건물 경계 사이로 이동한다.
-	if (Cargo.Path.Num() == 1)
-	{
-		const FVector Center = Cargo.TravelPoints[0];
-		FVector Start = Center, End = Center;
-		for (const FIntPoint Offset : { FIntPoint(1,0), FIntPoint(-1,0), FIntPoint(0,1), FIntPoint(0,-1) })
+		// 도로 액터는 메시 바닥을 SurfaceZ에 맞춘다. 08 세트의 노면은 그 위에 있다.
+		float Z = IsValid(Road) ? Road->SurfaceZ : 0.f;
+		if (IsValid(Road) && IsValid(Road->StraightMesh))
 		{
-			const auto* Building = Terrain->GetBuildingAtCell(Cargo.Path[0] + Offset);
-			const FVector Edge = Center + FVector(Offset.X, Offset.Y, 0) * (UTerrainDataLibrary::CellSize * .5);
-			if (Building == Cargo.SourceBuilding) Start = Edge;
-			if (Building == Cargo.DestinationBuilding) End = Edge;
+			const FVector Size = Road->StraightMesh->GetBoundingBox().GetSize();
+			if (FMath::IsNearlyEqual(Size.Y, double(UTerrainDataLibrary::CellSize), .1))
+				Z += float(Size.Z);
 		}
-		Cargo.TravelPoints = { Start, End };
+		Points.Add(Terrain->GridToWorld(Cell, true, Z));
 	}
+	Cargo.BuildLanePath(Points, -Terrain->GetPortFacingBuilding(Cargo.SourceBuilding, Cargo.Path[0], false),
+		Terrain->GetPortFacingBuilding(Cargo.DestinationBuilding, Cargo.Path.Last(), true));
+}
+
+bool UFactoryTransportSubsystem::SetShipmentPaused(FGuid ShipmentId, bool bPaused)
+{
+	auto* Cargo = Shipments.Find(ShipmentId);
+	if (!Cargo || Cargo->bAwaitingReturn)
+	{
+		UE_LOG(LogFactoryGame, Log, TEXT("SetShipmentPaused rejected [Id=%s Paused=%d]: %s"),
+			*ShipmentId.ToString(), bPaused, Cargo ? TEXT("Awaiting return") : TEXT("Unknown shipment"));
+		return false;
+	}
+	if (Cargo->bPaused != bPaused)
+	{
+		Cargo->bPaused = bPaused;
+		UE_LOG(LogFactoryGame, Log, TEXT("Shipment pause changed [Id=%s Paused=%d]"), *ShipmentId.ToString(), bPaused);
+	}
+	return true;
+}
+
+bool FFactoryShipment::Advance(double DeltaSeconds, double TotalDistance, double AvailableDistance)
+{
+	// 길이가 줄면 종점에서 멈추고, 늘면 실제 주행 거리를 그대로 사용한다.
+	const double Length = FMath::Max(0.0, TotalDistance);
+	TraveledDistance = FMath::Min(TraveledDistance, Length);
+	if (!bPaused && MoveSpeed > 0 && DeltaSeconds > 0 && AvailableDistance > 0)
+	{
+		const double Step = FMath::Min(double(MoveSpeed) * DeltaSeconds, AvailableDistance);
+		TraveledDistance = FMath::Min(Length, TraveledDistance + Step);
+	}
+	// 짧은 구간이나 종점 직전의 실수 반올림 때문에 조기 입고되지 않도록 거리로 판정한다.
+	const bool bArrived = TraveledDistance >= Length;
+	Progress = bArrived ? 1.f : float(TraveledDistance / Length);
+	return bArrived;
 }
 
 bool UFactoryTransportSubsystem::GetShipmentTransform(FGuid ShipmentId, FTransform& OutTransform) const
 {
 	OutTransform = FTransform::Identity;
 	const auto* Cargo = Shipments.Find(ShipmentId);
-	if (!Cargo || Cargo->TravelPoints.Num() < 2)
+	if (!Cargo || Cargo->LaneSegments.IsEmpty())
 	{
 		UE_LOG(LogFactoryGame, Verbose, TEXT("GetShipmentTransform unavailable [Id=%s]"), *ShipmentId.ToString());
 		return false;
 	}
-	const auto& Points = Cargo->TravelPoints;
-	const int32 Last = Points.Num() - 1;
-	const double Position = double(Cargo->Progress) * Last;
-	const int32 Index = FMath::Clamp(int32(Position), 0, FMath::Max(0, Last - 1));
-	// 코너 앞뒤 1/4 셀 범위에서 이차 곡선의 접선으로 회전한다.
-	const int32 Corner = FMath::RoundToInt(Position);
-	if (Corner > 0 && Corner < Last && FMath::Abs(Position - Corner) < .25)
-	{
-		const FVector Center = Points[Corner];
-		const double T = (Position - Corner + .25) * 2;
-		const FVector P = FMath::Lerp(FMath::Lerp(Center, Points[Corner-1], .25), Center, T);
-		const FVector Q = FMath::Lerp(Center, FMath::Lerp(Center, Points[Corner+1], .25), T);
-		OutTransform = FTransform((Q - P).Rotation(), FMath::Lerp(P, Q, T));
-		return true;
-	}
-	const FVector A = Points[Index];
-	const FVector B = Points[Index + 1];
-	OutTransform = FTransform((B - A).Rotation(), FMath::Lerp(A, B, Position - Index));
+	OutTransform = Cargo->GetLaneTransform();
 	return true;
+}
+
+void FFactoryShipment::BuildLanePath(TConstArrayView<FVector> Points, FVector EntryDirection, FVector ExitDirection)
+{
+	// SM_Road_Straight_08의 포장 폭은 400cm이고 코너 중심선 반경은 250cm다.
+	constexpr double Half = UTerrainDataLibrary::CellSize * .5;
+	constexpr double Lane = 100.0;
+	LaneSegments.Reset(Points.Num());
+	double Distance = 0;
+	int32 Previous = INDEX_NONE;
+	for (int32 I = 0; I < Points.Num();)
+	{
+		const FVector Center = Points[I];
+		int32 Next = I + 1;
+		while (Next < Points.Num() && Points[Next].Equals(Center, UE_DOUBLE_SMALL_NUMBER)) ++Next;
+		const bool bFirst = Previous == INDEX_NONE;
+		const bool bLast = Next == Points.Num();
+		FVector In = bFirst ? EntryDirection : (Center - Points[Previous]).GetSafeNormal2D();
+		FVector Out = bLast ? ExitDirection : (Points[Next] - Center).GetSafeNormal2D();
+		if (In.IsNearlyZero()) In = Out.IsNearlyZero() ? FVector::ForwardVector : Out;
+		if (Out.IsNearlyZero()) Out = In;
+		const FVector Right(-In.Y, In.X, 0);
+		const double Turn = FVector::DotProduct(Right, Out);
+		const bool bReverse = FVector::DotProduct(In, Out) < -.5;
+		const bool bStraight = !bReverse && FMath::Abs(Turn) < .5;
+		// 직선 양끝은 기존 셀 중앙을 유지한다. 한 셀 및 건물 앞 회전은 연결점부터 전 구간을 쓴다.
+		const double Before = bFirst ? (bStraight && !bLast ? 0. : Half) : .5 * FVector::Dist2D(Center, Points[Previous]);
+		const double After = bLast ? (bStraight && !bFirst ? 0. : Half) : .5 * FVector::Dist2D(Center, Points[Next]);
+		FFactoryLaneSegment S;
+		S.Forward = In;
+		S.Start = Center - In * Before + Right * Lane;
+		S.Start.Z = bFirst ? Center.Z : (Points[Previous].Z + Center.Z) * .5;
+		S.Rise = (bLast ? Center.Z : (Center.Z + Points[Next].Z) * .5) - S.Start.Z;
+		if (!bStraight)
+		{
+			// 부호가 있는 반경을 사용해 양방향 모두 원호의 접선과 진행 방향을 일치시킨다.
+			S.Angle = bReverse ? -UE_DOUBLE_PI : FMath::Sign(Turn) * UE_DOUBLE_HALF_PI;
+			S.Radius = bReverse ? -Lane : FMath::Sign(Turn) * Half - Lane;
+		}
+		const double Run = bStraight ? Before + After : S.Radius * S.Angle;
+		Distance += FMath::Sqrt(Run * Run + S.Rise * S.Rise);
+		S.EndDistance = Distance;
+		LaneSegments.Add(S);
+		Previous = I;
+		I = Next;
+	}
+}
+
+FTransform FFactoryShipment::GetLaneTransform() const
+{
+	return GetLaneTransformAt(TraveledDistance);
+}
+
+FTransform FFactoryShipment::GetLaneTransformAt(double Distance) const
+{
+	if (LaneSegments.IsEmpty()) return FTransform::Identity;
+	const double D = FMath::Clamp(Distance, 0., GetLaneLength());
+	const int32 Index = Algo::LowerBoundBy(LaneSegments, D, &FFactoryLaneSegment::EndDistance);
+	const auto& S = LaneSegments[Index];
+	const double Begin = Index ? LaneSegments[Index - 1].EndDistance : 0.;
+	const double Length = S.EndDistance - Begin;
+	const double T = Length > 0 ? (D - Begin) / Length : 0.;
+	FVector Location = S.Start;
+	FVector Forward = S.Forward;
+	if (S.Angle != 0.)
+	{
+		const FQuat Rotation(FVector::UpVector, S.Angle * T);
+		const FVector ToPivot = FVector::CrossProduct(FVector::UpVector, Forward) * S.Radius;
+		Location += ToPivot - Rotation.RotateVector(ToPivot);
+		Forward = Rotation.RotateVector(Forward);
+	}
+	else
+	{
+		Location += Forward * (T * FMath::Sqrt(FMath::Max(0., Length * Length - S.Rise * S.Rise)));
+	}
+	Location.Z += S.Rise * T;
+	return FTransform(Forward.Rotation(), Location);
 }
 
 void UFactoryTransportSubsystem::Tick(float DeltaTime)
 {
-	if (Shipments.IsEmpty() || bProcessingShipment || DeltaTime <= 0 || !FMath::IsFinite(DeltaTime)) return;
+	if (bProcessingShipment || DeltaTime <= 0 || !FMath::IsFinite(DeltaTime)) return;
 	TGuardValue<bool> Guard(bProcessingShipment, true);
 	TArray<FGuid> Arrivals;
-	TruckPoses.Reset(Shipments.Num());
+	Traffic->Simulate(Shipments,DeltaTime,Arrivals);
+	if (Shipments.IsEmpty()) return;
+	RefreshTruckPoses();
 	for (auto& Pair : Shipments)
 	{
-		auto& Cargo = Pair.Value;
-		if (Cargo.bAwaitingReturn)
-		{
-			const auto* Terrain = GetWorld()->GetSubsystem<UTerrainWorldSubsystem>();
-			if (Terrain && Terrain->IsRegisteredBuilding(Cargo.SourceBuilding) && IsValid(Cargo.SourceBuilding->Inventory)
-				&& Cargo.SourceBuilding->Inventory->OutputItems.FindRef(Cargo.ItemId) <= MAX_int32 - Cargo.Quantity)
-				Arrivals.Add(Pair.Key);
-			continue;
-		}
-		// 입구와 출구가 같은 도로 셀을 공유해도 한 셀의 운송 시간을 적용한다.
-		const double Distance = double(FMath::Max(1, Cargo.Path.Num() - 1)) * UTerrainDataLibrary::CellSize;
-		Cargo.Elapsed += DeltaTime;
-		Cargo.Progress = float(FMath::Min(1.0, Cargo.Elapsed * Cargo.MoveSpeed / Distance));
-		if (Cargo.Progress >= 1) Arrivals.Add(Pair.Key);
-		else
-		{
-			FTransform Pose;
-			if (GetShipmentTransform(Pair.Key, Pose)) TruckPoses.Add(Pose);
-		}
+		const auto& Cargo = Pair.Value;
+		if (!Cargo.bAwaitingReturn) continue;
+		const auto* Terrain = GetWorld()->GetSubsystem<UTerrainWorldSubsystem>();
+		if (Terrain && Terrain->IsRegisteredBuilding(Cargo.SourceBuilding) && IsValid(Cargo.SourceBuilding->Inventory)
+			&& Cargo.SourceBuilding->Inventory->OutputItems.FindRef(Cargo.ItemId) <= MAX_int32 - Cargo.Quantity)
+			Arrivals.Add(Pair.Key);
+	}
+	for (FGuid Id : Arrivals)
+	{
+		FFactoryShipment Cargo;
+		if (Shipments.RemoveAndCopyValue(Id, Cargo)) FinishShipment(MoveTemp(Cargo));
+	}
+}
+
+void UFactoryTransportSubsystem::RefreshTruckPoses()
+{
+	TruckPoses.Reset(Shipments.Num());
+	for (const auto& Pair : Shipments)
+	{
+		const auto& Cargo = Pair.Value;
+		if (!Cargo.bAwaitingReturn && Cargo.TraveledDistance < Cargo.GetLaneLength())
+			TruckPoses.Add(Cargo.GetLaneTransform());
 	}
 	if (!TruckPoses.IsEmpty() && !IsValid(TruckRenderer))
 	{
@@ -229,21 +357,34 @@ void UFactoryTransportSubsystem::Tick(float DeltaTime)
 		bRendererSpawnFailed = !TruckRenderer;
 	}
 	if (IsValid(TruckRenderer)) TruckRenderer->UpdateTrucks(TruckMesh, TruckPoses);
-	for (FGuid Id : Arrivals)
-	{
-		FFactoryShipment Cargo;
-		if (Shipments.RemoveAndCopyValue(Id, Cargo)) FinishShipment(MoveTemp(Cargo));
-	}
 }
 
-void UFactoryTransportSubsystem::FinishShipment(FFactoryShipment Cargo)
+bool UFactoryTransportSubsystem::CancelShipment(FGuid ShipmentId)
+{
+	auto* Found = Shipments.Find(ShipmentId);
+	if (bProcessingShipment || !Found || Found->bAwaitingReturn)
+	{
+		UE_LOG(LogFactoryGame,Log,TEXT("CancelShipment rejected [Id=%s]: %s"),*ShipmentId.ToString(),
+			bProcessingShipment ? TEXT("Busy") : Found ? TEXT("Already returning") : TEXT("Unknown shipment"));
+		return false;
+	}
+	TGuardValue<bool> Guard(bProcessingShipment,true);
+	Traffic->Leave(ShipmentId);
+	FFactoryShipment Cargo = Shipments.FindAndRemoveChecked(ShipmentId);
+	RefreshTruckPoses();
+	UE_LOG(LogFactoryGame,Log,TEXT("Shipment cancelled [Id=%s]"),*ShipmentId.ToString());
+	FinishShipment(MoveTemp(Cargo),true);
+	return true;
+}
+
+void UFactoryTransportSubsystem::FinishShipment(FFactoryShipment Cargo, bool bCancelled)
 {
 	const auto* Terrain = GetWorld()->GetSubsystem<UTerrainWorldSubsystem>();
 	auto* Destination = IsValid(Cargo.DestinationBuilding) ? Cargo.DestinationBuilding->Inventory.Get() : nullptr;
 	bool bDelivered = false;
 	if (!Cargo.bAwaitingReturn && IsValid(Destination))
 	{
-		if (Terrain && Terrain->IsRegisteredBuilding(Cargo.DestinationBuilding))
+		if (!bCancelled && Terrain && Terrain->IsRegisteredBuilding(Cargo.DestinationBuilding))
 			bDelivered = Destination->CompleteReservation(Cargo.ReservationId);
 		else Destination->CancelReservation(Cargo.ReservationId);
 	}
@@ -261,7 +402,8 @@ void UFactoryTransportSubsystem::FinishShipment(FFactoryShipment Cargo)
 		}
 		Cargo.bAwaitingReturn = false;
 		Source->OutputItems.FindOrAdd(Cargo.ItemId) += Cargo.Quantity;
-		UE_LOG(LogFactoryGame, Warning, TEXT("Shipment returned: destination or reservation unavailable [Id=%s]"), *Cargo.ShipmentId.ToString());
+		if (!bCancelled)
+			UE_LOG(LogFactoryGame, Warning, TEXT("Shipment returned: destination or reservation unavailable [Id=%s]"), *Cargo.ShipmentId.ToString());
 		Source->OnInventoryChanged.Broadcast({ { EFactoryInventorySlot::Output, Cargo.ItemId } });
 	}
 	UE_LOG(LogFactoryGame, Verbose, TEXT("Shipment finished [Id=%s Delivered=%d]"), *Cargo.ShipmentId.ToString(), bDelivered);
@@ -361,6 +503,7 @@ bool UFactoryTransportSubsystem::TryUpdateRoute(FGuid RouteId, FName ItemId, AFa
 	if (IsValid(PreviousDestination)) PreviousDestination->TransportDestinationRouteIds.Remove(RouteId);
 	DestinationBuilding->TransportDestinationRouteIds.AddUnique(RouteId);
 	Route.Status = EFactoryTransportRouteStatus::Ready;
+	Traffic->ForgetDeparture(RouteId);
 	Routes.Add(RouteId, Route); Paths.Add(RouteId, MoveTemp(Path)); OutRoute = Route;
 	UE_LOG(LogFactoryGame, Log, TEXT("Transport route updated [Id=%s]"), *RouteId.ToString());
 	OnRoutesChanged.Broadcast(Route.SourceBuilding);
@@ -378,6 +521,7 @@ bool UFactoryTransportSubsystem::RemoveRoute(FGuid RouteId, FText& OutFailureRea
 	}
 	AFactoryBuildingBase* Source = Existing->SourceBuilding;
 	AFactoryBuildingBase* Destination = Existing->DestinationBuilding;
+	Traffic->ForgetDeparture(RouteId);
 	Routes.Remove(RouteId); Paths.Remove(RouteId);
 	if (IsValid(Source)) Source->TransportSourceRouteIds.Remove(RouteId);
 	if (IsValid(Destination)) Destination->TransportDestinationRouteIds.Remove(RouteId);
@@ -398,6 +542,7 @@ void UFactoryTransportSubsystem::RefreshRoutes()
 		const auto Status = Evaluate(Pair.Value, Path, Reason);
 		if (Status != Pair.Value.Status || Path != Paths.FindChecked(Pair.Key))
 		{
+			Traffic->ForgetDeparture(Pair.Key);
 			Pair.Value.Status = Status;
 			auto& SavedPath = Paths.FindChecked(Pair.Key);
 			SavedPath.Reset();
